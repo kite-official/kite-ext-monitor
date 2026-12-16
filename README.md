@@ -2,6 +2,8 @@
 
 Kite 的**系统监控**扩展，原生 Rust + GPUI 实现，无 WebView；指标由 `sysinfo` 采集。
 
+![系统监控截图](docs/screenshot.png)
+
 ## 扩展功能（关键字 `mon`）
 
 输入 `mon`（或 `sysmon`、`monitor`、`系统监控`、`监控`、`性能`、`进程`、`jk`、`xtjk`、`jc`）回车进入：
