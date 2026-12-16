@@ -659,7 +659,7 @@ export_extension! {
     extension: MonitorExtension,
     id: "kite.monitor",
     name: "系统监控",
-    version: "0.1.0",
+    version: "0.1.1",
     author: "Kite",
     description: "实时查看 CPU、内存、磁盘、网络速率和占用最高的进程",
     icon: "icons/monitor.svg",
