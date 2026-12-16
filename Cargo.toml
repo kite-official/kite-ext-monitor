@@ -1,0 +1,17 @@
+[package]
+name = "kite-ext-monitor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Kite 的系统监控扩展：CPU、内存、磁盘、网络速率与占用最高的进程"
+
+[lib]
+crate-type = ["cdylib"]
+
+# When this repository is built by kite-build-actions it is copied into
+# `extensions/<name>` of a kite checkout, so this path resolves to kite's SDK.
+# See README.md for local development instructions.
+[dependencies]
+kite-sdk = { path = "../../crates/kite-sdk" }
+sysinfo = "0.40"
