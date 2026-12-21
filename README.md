@@ -13,6 +13,8 @@ Kite 的**系统监控**插件 —— **Rust + CPUI 纯 CPU 立即模式渲染�
 - **暂停 / 继续**：暂停后保留当前快照并停止采样，继续时立即重新采样；
 - **复制报告**：把当前快照（各指标 + Top 进程）导出为文本并复制到剪贴板（宿主会显示确认 toast）。
 
+界面沿用旧版 GPUI 仪表盘的布局与配色：整高圆角面板内，顶部是「系统监控」标题、实时状态与**右上角**的「暂停」「复制报告」按钮；中间一行四张指标卡（CPU / 内存 / 磁盘 / 网络，标签、强调点、数值、说明与底部细强调线）；下方进程表（序号、进程名、PID、CPU、内存，行间细分隔线）一直延伸到面板底部，没有底部说明行或底部按钮。
+
 > **关键字说明**：插件 ABI v1 每个插件只有一个 `KEYWORD`，本插件为 `mon`。旧版 GPUI 扩展的多关键字（`sysmon`、`monitor`、`系统监控`、`监控`、`性能`、`进程`、`jk`、`xtjk`、`jc`）不再支持，请输入 `mon `。
 
 在插件界面按 `Ctrl + D` 可分离为独立窗口（宿主功能；920 × 680）。
@@ -23,7 +25,7 @@ Kite **v0.4.0 起**使用 CPUI 插件 ABI v1；旧版 GPUI 扩展 DLL（只导�
 
 1. 从本仓库的 [Releases](https://github.com/kite-official/kite-ext-monitor/releases) 下载 `kite-ext-monitor-windows-x64.zip`，解压得到 `kite_ext_monitor.dll`；
 2. 把 DLL 放到 `%APPDATA%\Kite\extensions\`（或 `kite.exe` 同级的 `extensions\` 目录、`kite.exe` 旁边），或者设置环境变量 `KITE_PLUGIN_DIR` 指向 DLL 所在目录（设置后**只**扫描该目录，适合本地开发）；
-3. 重启 Kite，在 **设置 → 扩展** 中确认「系统监控 0.2.0」已加载，然后在搜索框输入 `mon ` 进入。
+3. 重启 Kite，在 **设置 → 扩展** 中确认「系统监控 0.2.1」已加载，然后在搜索框输入 `mon ` 进入。
 
 > 扩展商店中的上架包由各仓库的 Release 发布。如果商店里的仍是旧 GPUI 包，Kite v0.4.0 会提示协议不兼容并拒绝加载，请按上面的步骤手动安装新版 DLL。
 
@@ -55,7 +57,7 @@ $env:KITE_PLUGIN_DIR = "$w\plugins"
 kite-preview "$w\shot.bmp" --ext-keyword mon --frames 6
 ```
 
-stdout 出现 `plugin: 系统监控 (mon) v0.2.0` 即加载成功（没有 `plugin error`）；加上 `--light` 可预览浅色主题。把 BMP 转为 PNG 即可查看。
+stdout 出现 `plugin: 系统监控 (mon) v0.2.1` 即加载成功（没有 `plugin error`）；加上 `--light` 可预览浅色主题。把 BMP 转为 PNG 即可查看。
 
 ## 实现说明
 
@@ -63,11 +65,11 @@ stdout 出现 `plugin: 系统监控 (mon) v0.2.0` 即加载成功（没有 `plug
 | --- | --- |
 | `src/lib.rs` | `MonitorPlugin`（`Plugin` trait）与 `export_plugin!`；1 秒采样节拍、暂停/继续、复制报告、启动预热；以及离屏渲染 + 键盘触发按钮的 ABI 测试 |
 | `src/monitor.rs` | `sysinfo` 采集（`Collector`）、`Snapshot`、排序与格式化、文本报告；纯逻辑单元测试 |
-| `src/view.rs` | CPUI 立即模式界面：标题 + 实时状态、四张指标卡（图标、数值、说明、渐变进度条）、进程表、底部按钮 |
+| `src/view.rs` | CPUI 立即模式界面：整高圆角面板、标题 + 实时状态、右上角胶囊按钮（暂停/继续、复制报告/已复制报告）、四张指标卡（标签、强调点、数值、说明、底部比例强调线）、延伸到底部的进程表（行间细分隔线） |
 
 - **没有后台线程**：`new()` 里预热计数器并取首帧快照；之后每次 `ui()` 在运行时调用 `ui.request_repaint_after(250ms)` 请求重绘，按 1 秒间隔采样（启动前两次为 250ms 预热）。暂停时停止采样与定时重绘，继续时立即采样。
 - **进程 CPU**：`sysinfo` 的进程 CPU 需要至少 200ms 的刷新间隔；在第一个实测差值可用之前，用「累计 CPU 时间 / 运行时间」的均值（与 sysinfo 首个差值同义）填充进程列表，之后切换到实测值。
-- **主题**：颜色全部来自 `ui.theme()`（前景 / 弱文本 / 成功色等）或按 `is_dark()` 分支的叠加色；指标强调色沿用旧版配色（蓝/紫、绿/青、琥珀/玫红、青/绿），浅色主题下自动加深以保证对比度。
+- **主题**：深色主题沿用旧版配色（文字 `#F2F5FB` / `#8D96AD` / `#5F6880`，蓝紫、绿青、琥珀玫红、青绿四组强调色，约 `#111623 → #0D111B` 的蓝黑面板底，卡片与进程面板为半透明白叠加、行间隔线为 `white(0x07)`）；浅色主题使用白底深字和加深后的强调色，保证可读性、布局不破。
 - **导出符号**（`export_plugin!` 生成，ABI = 1，CPUI = `0.4.2`）：`kite_plugin_abi_version`、`kite_plugin_cpui_version`、`kite_plugin_manifest`、`kite_plugin_create`、`kite_plugin_render`、`kite_plugin_destroy`。
 - 不读取 `ctx.query()`；`mon` 后面输入的内容不会影响仪表盘。
 

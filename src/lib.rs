@@ -1,10 +1,11 @@
 //! Kite 系统监控插件 —— 关键字 `mon `。
 //!
 //! 基于 `kite-sdk` 0.2（Kite 插件 ABI v1）与 CPUI 0.4.2 的立即模式插件：
-//! 每次 `ui()` 调用都完整绘制一遍仪表盘（标题与状态、四张指标卡、进程表、
-//! 底部「暂停/继续」「复制报告」按钮）。指标由 `sysinfo` 在 UI 线程上按
-//! 1 秒间隔采样，不创建后台线程；采集与文本报告在 [`monitor`] 模块里，
-//! 渲染在 [`view`] 模块里。
+//! 每次 `ui()` 调用都完整绘制一遍仪表盘：整高圆角面板内是标题与实时状态、
+//! 右上角的「暂停/继续」「复制报告」按钮、四张指标卡，以及一直延伸到底部
+//! 的进程表（与旧版 GPUI 布局一致）。指标由 `sysinfo` 在 UI 线程上按 1 秒
+//! 间隔采样，不创建后台线程；采集与文本报告在 [`monitor`] 模块里，渲染在
+//! [`view`] 模块里。
 
 mod monitor;
 mod view;
@@ -174,7 +175,7 @@ mod tests {
         assert_eq!(field(manifest.name), "系统监控");
         assert_eq!(field(manifest.keyword), "mon");
         assert!(field(manifest.description).contains("CPU"));
-        assert_eq!(field(manifest.version), "0.2.0");
+        assert_eq!(field(manifest.version), "0.2.1");
 
         // The ABI requires a lowercase ASCII keyword without spaces.
         let keyword = field(manifest.keyword);
@@ -310,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_keyboard_drives_the_footer_buttons_through_the_abi() {
+    fn offscreen_keyboard_drives_the_header_buttons_through_the_abi() {
         let mut harness = Harness::new();
         let mut target = Offscreen::new(732.0, 558.0, 1.0).expect("offscreen target");
         let mut ctx = Context::new(Theme::dark());
@@ -319,7 +320,7 @@ mod tests {
         }
         assert!(harness.recorder.copied.lock().unwrap().is_empty());
 
-        // Focus order in the footer: "暂停" first, "复制报告" second.
+        // Focus order in the header: "暂停" first, "复制报告" second.
         for _ in 0..2 {
             ctx.input.push_key(Key::Tab);
             ctx.frame(&mut target, &mut harness);
