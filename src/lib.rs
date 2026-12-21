@@ -1,677 +1,347 @@
-//! Kite 示例扩展：系统监控。
+//! Kite 系统监控插件 —— 关键字 `mon `。
 //!
-//! 演示要点：
-//! * 扩展可以自由使用任何 Rust crate（这里使用 `sysinfo` 采集系统指标）；
-//! * 后台异步任务每秒刷新数据并通过 `ExtensionHost::notify` 驱动宿主重绘；
-//! * 使用 GPUI 构建仪表盘式自定义界面（指标卡片、进度条、进程列表）；
-//! * 通过宿主的剪贴板服务导出文本报告。
+//! 基于 `kite-sdk` 0.2（Kite 插件 ABI v1）与 CPUI 0.4.2 的立即模式插件：
+//! 每次 `ui()` 调用都完整绘制一遍仪表盘（标题与状态、四张指标卡、进程表、
+//! 底部「暂停/继续」「复制报告」按钮）。指标由 `sysinfo` 在 UI 线程上按
+//! 1 秒间隔采样，不创建后台线程；采集与文本报告在 [`monitor`] 模块里，
+//! 渲染在 [`view`] 模块里。
 
-use kite_sdk::gpui::{
-    ClickEvent, Div, FontWeight, Rgba, Window, div, linear_color_stop, linear_gradient, prelude::*, px, relative,
-    rgba,
-};
-use kite_sdk::prelude::*;
-use kite_sdk::{Extension, ExtensionHost, export_extension};
-use std::cmp::Ordering;
+mod monitor;
+mod view;
+
 use std::time::{Duration, Instant};
-use sysinfo::{Disks, Networks, ProcessesToUpdate, System};
 
-// ---------------------------------------------------------------------------
-// Palette
-// ---------------------------------------------------------------------------
+use cpui::Ui;
+use kite_sdk::{HostApi, Plugin, PluginCtx, export_plugin};
 
-fn text_primary() -> Rgba {
-    rgb(0xF2F5FB)
-}
-fn text_muted() -> Rgba {
-    rgb(0x8D96AD)
-}
-fn text_dim() -> Rgba {
-    rgb(0x5F6880)
-}
-fn white(alpha: u8) -> Rgba {
-    rgba((0xFFFFFF << 8) | alpha as u32)
-}
-fn tint(hex: u32, alpha: u8) -> Rgba {
-    rgba((hex << 8) | alpha as u32)
-}
+use monitor::{Collector, SAMPLE_INTERVAL, Snapshot};
 
-const BLUE: u32 = 0x7C9CFF;
-const VIOLET: u32 = 0xA78BFA;
-const GREEN: u32 = 0x34D399;
-const TEAL: u32 = 0x22D3EE;
-const AMBER: u32 = 0xFBBF24;
-const ROSE: u32 = 0xFB7185;
+/// 运行中每 250ms 请求一次重绘：采样每 1 秒发生一次，按钮和状态也能及时刷新。
+const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// 启动预热：前两次采样只间隔 250ms（之后恢复 1 秒），尽快拿到 CPU 与进程读数。
+const WARMUP_SAMPLES: u32 = 2;
+const WARMUP_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+/// 「已复制报告」按钮状态的持续时间。
+const COPY_NOTICE: Duration = Duration::from_millis(2200);
 
-// ---------------------------------------------------------------------------
-// Data model
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct ProcInfo {
-    name: String,
-    pid: u32,
-    cpu: f32,
-    mem: u64,
-}
-
-struct MonitorExtension {
-    host: ExtensionHost,
-    sys: System,
-    disks: Disks,
-    networks: Networks,
-    cpu_usage: f32,
-    cpu_cores: usize,
-    mem_used: u64,
-    mem_total: u64,
-    disk_used: u64,
-    disk_total: u64,
-    net_rx_rate: f64,
-    net_tx_rate: f64,
-    last_net: (u64, u64, Instant),
-    processes: Vec<ProcInfo>,
-    process_count: usize,
+/// 插件实例状态：进入关键字时创建，离开或隐藏时销毁。
+pub struct MonitorPlugin {
+    collector: Collector,
+    snapshot: Snapshot,
     paused: bool,
-    copy_notice: bool,
-    last_refresh: Instant,
+    /// 已完成的采样次数（用于启动预热）。
+    samples_taken: u32,
+    last_sample: Instant,
+    copied_at: Option<Instant>,
 }
 
-impl MonitorExtension {
-    fn refresh(&mut self) {
-        let now = Instant::now();
-        self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory();
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
-        self.networks.refresh(true);
-        self.disks.refresh(true);
-
-        self.cpu_usage = self.sys.global_cpu_usage();
-        self.cpu_cores = self.sys.cpus().len().max(1);
-        self.mem_used = self.sys.used_memory();
-        self.mem_total = self.sys.total_memory();
-
-        let mut disk_total = 0u64;
-        let mut disk_available = 0u64;
-        for disk in &self.disks {
-            let total = disk.total_space();
-            if total > 0 {
-                disk_total = disk_total.saturating_add(total);
-                disk_available = disk_available.saturating_add(disk.available_space());
-            }
+impl MonitorPlugin {
+    fn should_sample(&self, now: Instant) -> bool {
+        if self.paused {
+            return false;
         }
-        self.disk_total = disk_total;
-        self.disk_used = disk_total.saturating_sub(disk_available);
-
-        let rx_now: u64 = self.networks.iter().map(|(_, data)| data.total_received()).sum();
-        let tx_now: u64 = self
-            .networks
-            .iter()
-            .map(|(_, data)| data.total_transmitted())
-            .sum();
-        let elapsed = self.last_net.2.elapsed().as_secs_f64().max(0.05);
-        if rx_now >= self.last_net.0 && tx_now >= self.last_net.1 && self.last_refresh.elapsed().as_millis() > 100 {
-            self.net_rx_rate = (rx_now - self.last_net.0) as f64 / elapsed;
-            self.net_tx_rate = (tx_now - self.last_net.1) as f64 / elapsed;
+        let interval = if self.samples_taken < WARMUP_SAMPLES {
+            WARMUP_SAMPLE_INTERVAL
         } else {
-            self.net_rx_rate = 0.0;
-            self.net_tx_rate = 0.0;
-        }
-        self.last_net = (rx_now, tx_now, now);
-
-        let cores = self.cpu_cores as f32;
-        let mut processes: Vec<ProcInfo> = self
-            .sys
-            .processes()
-            .iter()
-            .map(|(pid, process)| ProcInfo {
-                name: process.name().to_string_lossy().to_string(),
-                pid: pid.as_u32(),
-                // sysinfo reports per-core percentages; normalise to total
-                // system capacity so it reads like Task Manager.
-                cpu: (process.cpu_usage() / cores).clamp(0.0, 100.0),
-                mem: process.memory(),
-            })
-            .collect();
-        self.process_count = processes.len();
-        processes.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.mem.cmp(&a.mem))
-        });
-        processes.truncate(6);
-        self.processes = processes;
-        self.last_refresh = now;
-    }
-
-    fn report(&self) -> String {
-        let mut lines = Vec::new();
-        lines.push("Kite 系统监控快照".to_string());
-        lines.push(format!(
-            "CPU: {:.1}%  ({} 核)",
-            self.cpu_usage, self.cpu_cores
-        ));
-        lines.push(format!(
-            "内存: {} / {} ({:.1}%)",
-            format_bytes(self.mem_used),
-            format_bytes(self.mem_total),
-            self.memory_percent()
-        ));
-        lines.push(format!(
-            "磁盘: {} / {} ({:.1}%)",
-            format_bytes(self.disk_used),
-            format_bytes(self.disk_total),
-            self.disk_percent()
-        ));
-        lines.push(format!(
-            "网络: ↓ {}  ↑ {}",
-            format_rate(self.net_rx_rate),
-            format_rate(self.net_tx_rate)
-        ));
-        lines.push(format!("进程总数: {}", self.process_count));
-        lines.push("占用最高的进程:".to_string());
-        for process in &self.processes {
-            lines.push(format!(
-                "  {:<28} PID {:<6} CPU {:>5.1}%  内存 {}",
-                truncate_chars(&process.name, 28),
-                process.pid,
-                process.cpu,
-                format_bytes(process.mem)
-            ));
-        }
-        lines.join("\n")
-    }
-
-    fn memory_percent(&self) -> f32 {
-        if self.mem_total == 0 {
-            0.0
-        } else {
-            (self.mem_used as f64 / self.mem_total as f64 * 100.0) as f32
-        }
-    }
-
-    fn disk_percent(&self) -> f32 {
-        if self.disk_total == 0 {
-            0.0
-        } else {
-            (self.disk_used as f64 / self.disk_total as f64 * 100.0) as f32
-        }
-    }
-}
-
-impl Extension for MonitorExtension {
-    fn new(cx: &mut Context<Self>, host: &ExtensionHost) -> Self {
-        let sys = System::new().expect("failed to initialise sysinfo");
-        let disks = Disks::new_with_refreshed_list().unwrap_or_else(|_| Disks::new().expect("disks"));
-        let networks = Networks::new_with_refreshed_list().unwrap_or_else(|_| Networks::new().expect("networks"));
-        let now = Instant::now();
-        let mut this = Self {
-            host: host.clone(),
-            sys,
-            disks,
-            networks,
-            cpu_usage: 0.0,
-            cpu_cores: 1,
-            mem_used: 0,
-            mem_total: 0,
-            disk_used: 0,
-            disk_total: 0,
-            net_rx_rate: 0.0,
-            net_tx_rate: 0.0,
-            last_net: (0, 0, now),
-            processes: Vec::new(),
-            process_count: 0,
-            paused: false,
-            copy_notice: false,
-            last_refresh: now,
+            SAMPLE_INTERVAL
         };
-        // Prime the CPU counters so the first visible sample is meaningful.
-        this.sys.refresh_cpu_usage();
-        this.sys.refresh_memory();
-        this.sys.refresh_processes(ProcessesToUpdate::All, true);
-        this.last_net = (
-            this.networks.iter().map(|(_, d)| d.total_received()).sum(),
-            this.networks.iter().map(|(_, d)| d.total_transmitted()).sum(),
-            now,
-        );
-
-        cx.spawn(async move |weak, cx| {
-            let mut first = true;
-            loop {
-                let delay = if first { 450 } else { 1000 };
-                first = false;
-                cx.background_executor().timer(Duration::from_millis(delay)).await;
-                let alive = weak
-                    .update(cx, |ext, cx| {
-                        if !ext.paused {
-                            ext.refresh();
-                            ext.host.notify(cx);
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        this
+        now.saturating_duration_since(self.last_sample) >= interval
     }
 
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cpu = self.cpu_usage.clamp(0.0, 100.0);
-        let mem_pct = self.memory_percent().clamp(0.0, 100.0);
-        let disk_pct = self.disk_percent().clamp(0.0, 100.0);
+    fn sample(&mut self) {
+        self.snapshot = self.collector.sample();
+        self.last_sample = Instant::now();
+        self.samples_taken = self.samples_taken.saturating_add(1);
+    }
 
-        // ---- Header --------------------------------------------------------
-        let live_dot = if self.paused { text_dim() } else { rgb(GREEN) };
-        let header = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text_primary())
-                            .child("系统监控"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(div().size(px(6.)).rounded_full().bg(live_dot))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(text_muted())
-                                    .child(if self.paused { "已暂停刷新" } else { "实时 · 每秒刷新" }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("mon-pause")
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded_full()
-                            .bg(white(0x0C))
-                            .border_1()
-                            .border_color(white(0x14))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(text_muted())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(white(0x18)).text_color(text_primary()))
-                            .active(|style| style.opacity(0.85))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                this.paused = !this.paused;
-                                this.copy_notice = false;
-                                this.host.notify(cx);
-                            }))
-                            .child(if self.paused { "继续" } else { "暂停" }),
-                    )
-                    .child(
-                        div()
-                            .id("mon-copy")
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .active(|style| style.opacity(0.85))
-                            .when(self.copy_notice, |el| {
-                                el.bg(tint(GREEN, 0x26)).text_color(rgb(GREEN)).border_1().border_color(tint(GREEN, 0x44))
-                            })
-                            .when(!self.copy_notice, |el| {
-                                el.bg(tint(BLUE, 0x22))
-                                    .text_color(rgb(BLUE))
-                                    .border_1()
-                                    .border_color(tint(BLUE, 0x44))
-                                    .hover(|style| style.bg(tint(BLUE, 0x34)))
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                let report = this.report();
-                                this.host.copy_to_clipboard(cx, report);
-                                this.copy_notice = true;
-                                this.host.notify(cx);
-                            }))
-                            .child(if self.copy_notice { "已复制报告" } else { "复制报告" }),
-                    ),
-            );
+    fn copy_notice_active(&self, now: Instant) -> bool {
+        self.copied_at
+            .is_some_and(|at| now.saturating_duration_since(at) < COPY_NOTICE)
+    }
 
-        // ---- Metric cards --------------------------------------------------
-        let cards = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(metric_card(
-                "CPU",
-                format!("{:.0}%", cpu),
-                format!("{} 核 · 全局占用", self.cpu_cores),
-                cpu,
-                BLUE,
-                VIOLET,
-            ))
-            .child(metric_card(
-                "内存",
-                format!("{:.0}%", mem_pct),
-                format!("{} / {}", format_bytes(self.mem_used), format_bytes(self.mem_total)),
-                mem_pct,
-                GREEN,
-                TEAL,
-            ))
-            .child(metric_card(
-                "磁盘",
-                format!("{:.0}%", disk_pct),
-                format!("{} / {}", format_bytes(self.disk_used), format_bytes(self.disk_total)),
-                disk_pct,
-                AMBER,
-                ROSE,
-            ))
-            .child(metric_card(
-                "网络",
-                format_rate(self.net_rx_rate),
-                format!("↑ {}", format_rate(self.net_tx_rate)),
-                -1.0,
-                TEAL,
-                GREEN,
-            ));
-
-        // ---- Process table -------------------------------------------------
-        let mut process_rows = div().flex().flex_col().w_full();
-        if self.processes.is_empty() {
-            process_rows = process_rows.child(
-                div()
-                    .py(px(18.))
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .text_size(px(12.))
-                    .text_color(text_dim())
-                    .child("正在采集进程数据…"),
-            );
+    /// 清除过期的「已复制报告」提示。
+    fn expire_copy_notice(&mut self, now: Instant) {
+        if self.copied_at.is_some() && !self.copy_notice_active(now) {
+            self.copied_at = None;
         }
-        let total_rows = self.processes.len();
-        for (index, process) in self.processes.iter().enumerate() {
-            let cpu_color = if process.cpu >= 20.0 {
-                rgb(ROSE)
-            } else if process.cpu >= 5.0 {
-                rgb(AMBER)
-            } else {
-                rgb(BLUE)
+    }
+
+    /// 「暂停 / 继续」：切换标志；继续时立刻采样，不等下一个 1 秒节拍。
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.copied_at = None;
+        if !self.paused {
+            self.sample();
+        }
+    }
+
+    /// 「复制报告」：把当前快照交给宿主剪贴板，并开始显示「已复制报告」。
+    fn copy_report(&mut self, copy: impl FnOnce(&str)) {
+        copy(&self.snapshot.report());
+        self.copied_at = Some(Instant::now());
+    }
+}
+
+impl Plugin for MonitorPlugin {
+    const ID: &'static str = "kite.monitor";
+    const NAME: &'static str = "系统监控";
+    const KEYWORD: &'static str = "mon";
+    const DESCRIPTION: &'static str = "实时查看 CPU、内存、磁盘、网络速率和占用最高的进程";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    fn new(_host: &HostApi) -> Self {
+        let mut collector = Collector::new();
+        // 预热计数器后立即取一份快照，首帧就有内存 / 磁盘 / 进程数据。
+        let snapshot = collector.sample();
+        Self {
+            collector,
+            snapshot,
+            paused: false,
+            samples_taken: 0,
+            last_sample: Instant::now(),
+            copied_at: None,
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>, ctx: &mut PluginCtx<'_>) {
+        let now = Instant::now();
+        self.expire_copy_notice(now);
+        if self.should_sample(now) {
+            self.sample();
+        }
+
+        let state = view::ViewState {
+            paused: self.paused,
+            copied: self.copy_notice_active(now),
+            system_available: self.collector.system_available(),
+        };
+        let actions = view::draw(ui, &self.snapshot, state);
+
+        if actions.toggle_pause {
+            self.toggle_pause();
+        }
+        if actions.copy_report {
+            // 宿主的 copy_text 会写入剪贴板并显示确认 toast。
+            self.copy_report(|text| ctx.copy_text(text));
+        }
+
+        // 按钮点击后的状态变化（暂停/继续、已复制提示）需要下一帧才能看到。
+        if actions.toggle_pause || actions.copy_report {
+            ui.request_repaint_after(Duration::from_millis(16));
+        }
+        // 运行中保持 250ms 的重绘节拍；暂停时只在「已复制」提示需要消退时重绘。
+        if !self.paused || self.copied_at.is_some() {
+            ui.request_repaint_after(REPAINT_INTERVAL);
+        }
+    }
+}
+
+export_plugin!(MonitorPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex};
+
+    use cpui::{App, Context, Key, Offscreen, Theme, Ui};
+    use kite_sdk::FfiStr;
+
+    fn empty_host() -> HostApi {
+        HostApi {
+            abi_version: kite_sdk::ABI_VERSION,
+            cpui_version: FfiStr::empty(),
+            host: std::ptr::null_mut(),
+            copy_text: None,
+            open_url: None,
+            notify: None,
+            set_query: None,
+            close: None,
+            hide: None,
+        }
+    }
+
+    #[test]
+    fn exported_abi_manifest_matches_the_plugin() {
+        assert_eq!(crate::kite_plugin_abi_version(), 1);
+        let cpui_version = unsafe { crate::kite_plugin_cpui_version().to_string() };
+        assert_eq!(cpui_version, "0.4.2");
+
+        let manifest = unsafe { &*crate::kite_plugin_manifest() };
+        assert_eq!(manifest.abi_version, 1);
+        let field = |value: FfiStr| unsafe { value.to_string() };
+        assert_eq!(field(manifest.id), "kite.monitor");
+        assert_eq!(field(manifest.name), "系统监控");
+        assert_eq!(field(manifest.keyword), "mon");
+        assert!(field(manifest.description).contains("CPU"));
+        assert_eq!(field(manifest.version), "0.2.0");
+
+        // The ABI requires a lowercase ASCII keyword without spaces.
+        let keyword = field(manifest.keyword);
+        assert!(!keyword.is_empty());
+        assert!(keyword.chars().all(|c| c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn pause_stops_sampling_and_resume_samples_immediately() {
+        let host = empty_host();
+        let mut plugin = MonitorPlugin::new(&host);
+        assert!(!plugin.paused);
+        let before = plugin.samples_taken;
+
+        plugin.toggle_pause();
+        assert!(plugin.paused);
+        assert_eq!(plugin.samples_taken, before, "pausing must not sample");
+        let far_future = Instant::now() + Duration::from_secs(30);
+        assert!(
+            !plugin.should_sample(far_future),
+            "a paused plugin never becomes due for sampling"
+        );
+
+        plugin.toggle_pause();
+        assert!(!plugin.paused);
+        assert_eq!(
+            plugin.samples_taken,
+            before + 1,
+            "resuming takes a fresh sample right away"
+        );
+        // After the warm-up, samples are one second apart again.
+        assert!(!plugin.should_sample(plugin.last_sample));
+        assert!(plugin.should_sample(plugin.last_sample + SAMPLE_INTERVAL));
+    }
+
+    #[test]
+    fn copy_report_sends_the_snapshot_and_expires_the_notice() {
+        let host = empty_host();
+        let mut plugin = MonitorPlugin::new(&host);
+        let mut copied: Option<String> = None;
+        plugin.copy_report(|text| copied = Some(text.to_string()));
+
+        let report = copied.expect("copy_report must hand the report to the host");
+        assert!(report.starts_with("Kite 系统监控快照"));
+        assert!(report.contains("进程总数:"));
+        assert_eq!(report, plugin.snapshot.report());
+
+        let copied_at = plugin.copied_at.expect("notice starts on copy");
+        assert!(plugin.copy_notice_active(copied_at));
+        assert!(plugin.copy_notice_active(copied_at + Duration::from_millis(500)));
+        assert!(!plugin.copy_notice_active(copied_at + COPY_NOTICE));
+        plugin.expire_copy_notice(copied_at + COPY_NOTICE);
+        assert!(plugin.copied_at.is_none(), "an expired notice is cleared");
+
+        // Pausing hides a pending notice (as the GPUI dashboard did).
+        plugin.copy_report(|_| {});
+        assert!(plugin.copied_at.is_some());
+        plugin.toggle_pause();
+        assert!(plugin.copied_at.is_none());
+    }
+
+    /// Records the strings the plugin hands to the host's `copy_text` callback.
+    #[derive(Default)]
+    struct Recorder {
+        copied: Mutex<Vec<String>>,
+    }
+
+    unsafe extern "C" fn record_copy(host: *mut c_void, ptr: *const u8, len: usize) {
+        // SAFETY: the harness keeps the `Arc<Recorder>` alive for the plugin's
+        // whole lifetime and the host only passes valid UTF-8 for this call.
+        let recorder = unsafe { &*(host as *const Recorder) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        recorder
+            .copied
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(bytes).into_owned());
+    }
+
+    /// Drives the real ABI entry points (`kite_plugin_create` / `render` /
+    /// `destroy`) inside CPUI's offscreen target, the same way the launcher does.
+    struct Harness {
+        plugin: *mut c_void,
+        recorder: Arc<Recorder>,
+        _host: Box<HostApi>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let recorder = Arc::new(Recorder::default());
+            let host = Box::new(HostApi {
+                abi_version: kite_sdk::ABI_VERSION,
+                cpui_version: FfiStr::from_static(kite_sdk::CPUI_VERSION),
+                host: Arc::as_ptr(&recorder) as *mut c_void,
+                copy_text: Some(record_copy),
+                open_url: None,
+                notify: None,
+                set_query: None,
+                close: None,
+                hide: None,
+            });
+            let plugin = unsafe { kite_sdk::__private::create::<MonitorPlugin>(&*host) };
+            assert!(!plugin.is_null(), "kite_plugin_create must succeed");
+            Self {
+                plugin,
+                recorder,
+                _host: host,
+            }
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            unsafe { kite_sdk::__private::destroy::<MonitorPlugin>(self.plugin) };
+        }
+    }
+
+    impl App for Harness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            // 732 × 558 is the content region the launcher gives the plugin at
+            // 780 × 684; the same content also fits the 920 × 680 detached window.
+            let query = b"";
+            let code = unsafe {
+                kite_sdk::__private::render::<MonitorPlugin>(
+                    self.plugin,
+                    ui as *mut Ui<'_> as *mut c_void,
+                    query.as_ptr(),
+                    query.len(),
+                )
             };
-            let mut row = div()
-                .w_full()
-                .h(px(29.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .border_b_1()
-                .border_color(white(0x07))
-                .text_size(px(12.5))
-                .child(
-                    div()
-                        .w(px(18.))
-                        .font_family("Segoe UI")
-                        .text_size(px(11.))
-                        .text_color(text_dim())
-                        .child(format!("{:02}", index + 1)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(text_primary())
-                        .child(process.name.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(62.))
-                        .font_family("Consolas")
-                        .text_size(px(11.5))
-                        .text_color(text_dim())
-                        .child(format!("PID {}", process.pid)),
-                )
-                .child(
-                    div()
-                        .w(px(66.))
-                        .flex()
-                        .justify_end()
-                        .font_family("Segoe UI")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cpu_color)
-                        .child(format!("{:.1}%", process.cpu)),
-                )
-                .child(
-                    div()
-                        .w(px(78.))
-                        .flex()
-                        .justify_end()
-                        .font_family("Segoe UI")
-                        .text_color(text_muted())
-                        .child(format_bytes(process.mem)),
-                );
-            if index + 1 == total_rows {
-                row = row.border_b_0();
-            }
-            process_rows = process_rows.child(row);
+            assert_eq!(code, 0, "kite_plugin_render must report success");
+        }
+    }
+
+    #[test]
+    fn offscreen_keyboard_drives_the_footer_buttons_through_the_abi() {
+        let mut harness = Harness::new();
+        let mut target = Offscreen::new(732.0, 558.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(Theme::dark());
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut harness);
+        }
+        assert!(harness.recorder.copied.lock().unwrap().is_empty());
+
+        // Focus order in the footer: "暂停" first, "复制报告" second.
+        for _ in 0..2 {
+            ctx.input.push_key(Key::Tab);
+            ctx.frame(&mut target, &mut harness);
+        }
+        ctx.input.push_key(Key::Enter);
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut harness);
         }
 
-        let process_header = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .mb(px(4.))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(text_dim())
-                    .child("占用最高的进程"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(text_dim())
-                    .child(format!("共 {} 个进程", self.process_count)),
-            );
+        let copied = harness.recorder.copied.lock().unwrap().clone();
+        assert_eq!(copied.len(), 1, "Enter on 复制报告 must copy exactly once");
+        assert!(copied[0].starts_with("Kite 系统监控快照"), "{}", copied[0]);
+        assert!(copied[0].contains("占用最高的进程:"), "{}", copied[0]);
 
-        let process_panel = div()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .rounded(px(13.))
-            .bg(white(0x07))
-            .border_1()
-            .border_color(white(0x0B))
-            .px(px(12.))
-            .py(px(10.))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(process_header)
-            .child(process_rows);
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(11.))
-            .px(px(4.))
-            .py(px(2.))
-            .child(header)
-            .child(cards)
-            .child(process_panel)
-    }
-}
-
-/// Build one glassy metric card. `percent < 0.0` renders no progress bar
-/// (used by the network card, which shows two rates instead).
-#[allow(clippy::too_many_arguments)]
-fn metric_card(
-    label: &'static str,
-    value: String,
-    sub: String,
-    percent: f32,
-    accent_hex: u32,
-    accent2_hex: u32,
-) -> Div {
-    let accent = rgb(accent_hex);
-    let accent2 = rgb(accent2_hex);
-    let mut card = div()
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(106.))
-        .rounded(px(13.))
-        .bg(white(0x08))
-        .border_1()
-        .border_color(white(0x0D))
-        .px(px(12.))
-        .py(px(11.))
-        .flex()
-        .flex_col()
-        .justify_between()
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(text_muted())
-                        .child(label),
-                )
-                .child(div().size(px(6.)).rounded_full().bg(tint(accent_hex, 0xCC))),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .font_family("Segoe UI")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(if percent < 0.0 { px(22.) } else { px(26.) })
-                        .text_color(text_primary())
-                        .child(value),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(text_dim())
-                        .truncate()
-                        .child(sub),
-                ),
-        );
-
-    if percent >= 0.0 {
-        let fraction = (percent / 100.0).clamp(0.0, 1.0);
-        card = card.child(
-            div()
-                .w_full()
-                .h(px(5.))
-                .rounded_full()
-                .bg(white(0x12))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(fraction))
-                        .rounded_full()
-                        .bg(linear_gradient(
-                            90.,
-                            linear_color_stop(accent, 0.0),
-                            linear_color_stop(accent2, 1.0),
-                        )),
-                ),
-        );
-    }
-
-    card
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let value = bytes as f64;
-    if value >= GB {
-        format!("{:.1} GB", value / GB)
-    } else if value >= MB {
-        format!("{:.0} MB", value / MB)
-    } else if value >= KB {
-        format!("{:.0} KB", value / KB)
-    } else {
-        format!("{} B", bytes)
-    }
-}
-
-fn format_rate(bytes_per_sec: f64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    if bytes_per_sec >= MB {
-        format!("{:.1} MB/s", bytes_per_sec / MB)
-    } else if bytes_per_sec >= KB {
-        format!("{:.0} KB/s", bytes_per_sec / KB)
-    } else {
-        format!("{:.0} B/s", bytes_per_sec.max(0.0))
-    }
-}
-
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let mut result: String = text.chars().take(max.saturating_sub(1)).collect();
-        result.push('…');
-        result
-    }
-}
-
-export_extension! {
-    extension: MonitorExtension,
-    id: "kite.monitor",
-    name: "系统监控",
-    version: "0.1.1",
-    author: "Kite",
-    description: "实时查看 CPU、内存、磁盘、网络速率和占用最高的进程",
-    icon: "icons/monitor.svg",
-    accent: 0x22D3EE,
-    commands: [
-        {
-            keyword: "mon",
-            keywords: "sysmon,monitor,系统监控,监控,性能,进程,jk,xtjk,jc",
-            title: "系统监控",
-            subtitle: "CPU · 内存 · 磁盘 · 网络 · 进程",
-            icon: "icons/monitor.svg",
-            accent: 0x22D3EE,
+        // The first button toggles pause: Tab back to it and press Enter; the
+        // copy button must not fire again and rendering keeps working.
+        ctx.input.push_key(Key::Tab);
+        ctx.frame(&mut target, &mut harness);
+        ctx.input.push_key(Key::Enter);
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut harness);
         }
-    ],
+        assert_eq!(harness.recorder.copied.lock().unwrap().len(), 1);
+    }
 }

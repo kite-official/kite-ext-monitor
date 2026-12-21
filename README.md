@@ -1,47 +1,81 @@
 # kite-ext-monitor
 
-Kite 的**系统监控**扩展，原生 Rust + GPUI 实现，无 WebView；指标由 `sysinfo` 采集。
+Kite 的**系统监控**插件 —— **Rust + CPUI 纯 CPU 立即模式渲染（kite-sdk 0.2 / 插件 ABI v1）**，无 WebView、无 GPU；指标由 `sysinfo` 采集。
 
 ![系统监控截图](docs/screenshot.png)
 
-## 扩展功能（关键字 `mon`）
+## 功能（关键字 `mon`）
 
-输入 `mon`（或 `sysmon`、`monitor`、`系统监控`、`监控`、`性能`、`进程`、`jk`、`xtjk`、`jc`）回车进入：
+在搜索框输入 `mon`（关键字后跟一个空格）进入：
 
-- **实时仪表盘**：CPU（核数 + 全局占用）、内存、磁盘、网络上下行速率，每秒刷新；
-- **进程列表**：占用最高的进程（名称、PID、CPU、内存）与进程总数；
-- **暂停 / 继续**刷新；
-- **复制报告**：把当前快照（各指标 + Top 进程）导出为文本并复制到剪贴板。
+- **实时仪表盘**：CPU（核数 + 全局占用）、内存、磁盘、网络上下行速率，每 1 秒刷新；
+- **进程列表**：按 CPU（其次内存）排序的占用最高进程（名称、PID、CPU、内存），以及进程总数；
+- **暂停 / 继续**：暂停后保留当前快照并停止采样，继续时立即重新采样；
+- **复制报告**：把当前快照（各指标 + Top 进程）导出为文本并复制到剪贴板（宿主会显示确认 toast）。
 
-在扩展界面按 `Ctrl + D` 可分离为独立窗口。
+> **关键字说明**：插件 ABI v1 每个插件只有一个 `KEYWORD`，本插件为 `mon`。旧版 GPUI 扩展的多关键字（`sysmon`、`monitor`、`系统监控`、`监控`、`性能`、`进程`、`jk`、`xtjk`、`jc`）不再支持，请输入 `mon `。
+
+在插件界面按 `Ctrl + D` 可分离为独立窗口（宿主功能；920 × 680）。
 
 ## 安装
 
-Kite 启动器**不内置任何扩展**，推荐在 Kite 的 **设置 → 扩展商店** 搜索 `kite-ext-monitor`（或「系统监控」）后点击「安装」，
-扩展会被安装到 `%APPDATA%\Kite\extensions`。
+Kite **v0.4.0 起**使用 CPUI 插件 ABI v1；旧版 GPUI 扩展 DLL（只导出 `kite_extension_entry_v1`）无法加载，请使用本仓库 **0.2.x** 的 DLL。
 
-也可以从本仓库的 [Releases](https://github.com/kite-official/kite-ext-monitor/releases) 下载最新的
-`kite-ext-monitor-windows-x64.zip`，解压得到 `kite_ext_monitor.dll`，放到 `%APPDATA%\Kite\extensions`
-（或 `kite.exe` 同级的 `extensions\` 目录、`kite.exe` 旁边）。
+1. 从本仓库的 [Releases](https://github.com/kite-official/kite-ext-monitor/releases) 下载 `kite-ext-monitor-windows-x64.zip`，解压得到 `kite_ext_monitor.dll`；
+2. 把 DLL 放到 `%APPDATA%\Kite\extensions\`（或 `kite.exe` 同级的 `extensions\` 目录、`kite.exe` 旁边），或者设置环境变量 `KITE_PLUGIN_DIR` 指向 DLL 所在目录（设置后**只**扫描该目录，适合本地开发）；
+3. 重启 Kite，在 **设置 → 扩展** 中确认「系统监控 0.2.0」已加载，然后在搜索框输入 `mon ` 进入。
+
+> 扩展商店中的上架包由各仓库的 Release 发布。如果商店里的仍是旧 GPUI 包，Kite v0.4.0 会提示协议不兼容并拒绝加载，请按上面的步骤手动安装新版 DLL。
 
 ## 本地开发
 
-扩展必须与启动器在同一个 Cargo 工作区、用同一工具链编译（框架会校验 ABI 版本）：
+本仓库是独立的 Cargo crate，直接以兄弟目录引用 Kite 源码里的 SDK，**不需要**把扩展拷进 Kite 工作区：
 
 ```powershell
 git clone https://github.com/kite-official/kite
-git clone https://github.com/kite-official/kite-ext-monitor kite/extensions/kite-ext-monitor
-cd kite
-cargo build -p kite-launcher -p kite-ext-monitor
-# 运行 target\debug\kite.exe，本地构建的扩展 DLL 会被自动发现
+git clone https://github.com/kite-official/kite-ext-monitor
+cd kite-ext-monitor
+cargo build --release
+# 产物：target\release\kite_ext_monitor.dll
+cargo test
 ```
+
+依赖要求（必须与宿主一致）：`cpui = "=0.4.2"`、`kite-sdk 0.2`（ABI v1，`Cargo.toml` 里是 `../kite/crates/kite-sdk`）；Rust 2024 edition，建议使用与 Kite CI 相同的工具链（`1.100.0-x86_64-pc-windows-msvc`）。
+
+### 离屏预览
+
+先用 Kite 仓库构建离屏预览器（`cargo build --release -p kite-launcher --bin kite-preview`，下文以 `kite-preview` 代表生成的 `kite-preview.exe`），它会在不打开窗口的情况下渲染真实宿主界面：
+
+```powershell
+$w = "$env:TEMP\kite-monitor-preview"
+New-Item -ItemType Directory -Force "$w\plugins", "$w\data" | Out-Null
+Copy-Item target\release\kite_ext_monitor.dll "$w\plugins\"
+$env:KITE_DATA_DIR = "$w\data"
+$env:KITE_PLUGIN_DIR = "$w\plugins"
+kite-preview "$w\shot.bmp" --ext-keyword mon --frames 6
+```
+
+stdout 出现 `plugin: 系统监控 (mon) v0.2.0` 即加载成功（没有 `plugin error`）；加上 `--light` 可预览浅色主题。把 BMP 转为 PNG 即可查看。
+
+## 实现说明
+
+| 文件 | 内容 |
+| --- | --- |
+| `src/lib.rs` | `MonitorPlugin`（`Plugin` trait）与 `export_plugin!`；1 秒采样节拍、暂停/继续、复制报告、启动预热；以及离屏渲染 + 键盘触发按钮的 ABI 测试 |
+| `src/monitor.rs` | `sysinfo` 采集（`Collector`）、`Snapshot`、排序与格式化、文本报告；纯逻辑单元测试 |
+| `src/view.rs` | CPUI 立即模式界面：标题 + 实时状态、四张指标卡（图标、数值、说明、渐变进度条）、进程表、底部按钮 |
+
+- **没有后台线程**：`new()` 里预热计数器并取首帧快照；之后每次 `ui()` 在运行时调用 `ui.request_repaint_after(250ms)` 请求重绘，按 1 秒间隔采样（启动前两次为 250ms 预热）。暂停时停止采样与定时重绘，继续时立即采样。
+- **进程 CPU**：`sysinfo` 的进程 CPU 需要至少 200ms 的刷新间隔；在第一个实测差值可用之前，用「累计 CPU 时间 / 运行时间」的均值（与 sysinfo 首个差值同义）填充进程列表，之后切换到实测值。
+- **主题**：颜色全部来自 `ui.theme()`（前景 / 弱文本 / 成功色等）或按 `is_dark()` 分支的叠加色；指标强调色沿用旧版配色（蓝/紫、绿/青、琥珀/玫红、青/绿），浅色主题下自动加深以保证对比度。
+- **导出符号**（`export_plugin!` 生成，ABI = 1，CPUI = `0.4.2`）：`kite_plugin_abi_version`、`kite_plugin_cpui_version`、`kite_plugin_manifest`、`kite_plugin_create`、`kite_plugin_render`、`kite_plugin_destroy`。
+- 不读取 `ctx.query()`；`mon` 后面输入的内容不会影响仪表盘。
 
 ## CI
 
-`.github/workflows/release.yml` 调用 [kite-build-actions](https://github.com/kite-official/kite-build-actions)
-的 `build-extension.yml`：检出 `kite_ref` 指定的 Kite 工作区，把本仓库拷入 `extensions/ext-under-test`，
-用固定工具链 `1.100.0-x86_64-pc-windows-msvc` 运行测试并编译 `cdylib`，打包 `kite-ext-monitor-windows-x64.zip`；
-推送 `v*` 标签时创建 GitHub Release 并附带该 zip。
+`.github/workflows/release.yml` 在 `windows-latest` 上用固定工具链 `1.100.0-x86_64-pc-windows-msvc`：把 Kite 检出到兄弟目录 `kite/`、本仓库检出到 `extension/`，在 `extension/` 里执行 `cargo test --release`、`cargo build --release`，把 `kite_ext_monitor.dll` 打包为 `kite-ext-monitor-windows-x64.zip` 并上传工件；推送 `v*` 标签时创建/更新 GitHub Release 并附带该 zip。
+
+workflow 里 Kite 的 `ref` 目前指向 `main`（v0.4.0 尚未打标签，ABI v1 的 `kite-sdk 0.2` 先落在 main 上）；Kite `v0.4.0` 发布后请把它改为该标签。
 
 ## 许可
 

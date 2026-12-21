@@ -1,17 +1,23 @@
 [package]
 name = "kite-ext-monitor"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Kite 的系统监控扩展：CPU、内存、磁盘、网络速率与占用最高的进程"
+description = "Kite 的系统监控插件：CPU、内存、磁盘、网络速率与占用最高的进程（kite-sdk 0.2 / CPUI / 插件 ABI v1）"
 
 [lib]
 crate-type = ["cdylib"]
 
-# When this repository is built by kite-build-actions it is copied into
-# `extensions/<name>` of a kite checkout, so this path resolves to kite's SDK.
-# See README.md for local development instructions.
+# 独立 crate：以兄弟目录方式引用 Kite 源码里的 SDK（../kite/crates/kite-sdk），
+# 不要被编进 Kite 启动器的 workspace。详见 README.md 的本地开发说明。
+[workspace]
+
 [dependencies]
-kite-sdk = { path = "../../crates/kite-sdk" }
+kite-sdk = { path = "../kite/crates/kite-sdk" }
+cpui = "=0.4.2"
 sysinfo = "0.40"
+
+[profile.release]
+opt-level = "s"
+strip = true
