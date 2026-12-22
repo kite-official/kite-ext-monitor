@@ -1,6 +1,6 @@
 # kite-ext-monitor
 
-Kite 的**系统监控**插件 —— **Rust + CPUI 纯 CPU 立即模式渲染（kite-sdk 0.2 / 插件 ABI v1）**，无 WebView、无 GPU；指标由 `sysinfo` 采集。当前版本 **0.2.1**，面向 Kite v0.4.0。
+Kite 的**系统监控**插件 —— **Rust + CPUI 纯 CPU 立即模式渲染（kite-sdk 0.3 / 插件 ABI v1）**，无 WebView、无 GPU；指标由 `sysinfo` 采集。当前版本 **0.2.2**，面向 Kite v0.4.0。
 
 ![系统监控截图](docs/screenshot.png)
 
@@ -20,12 +20,12 @@ Kite 的**系统监控**插件 —— **Rust + CPUI 纯 CPU 立即模式渲染�
 ## 兼容性与安装
 
 - **宿主**：Kite **v0.4.0** 及以上（Windows x64 MSVC）；
-- **依赖与 ABI**：`kite-sdk` 0.2（Kite 插件 ABI v1：`Plugin` trait + `export_plugin!`，DLL 导出 `kite_plugin_abi_version` / `kite_plugin_cpui_version` / `kite_plugin_manifest` / `kite_plugin_create` / `kite_plugin_render` / `kite_plugin_destroy`）、`cpui = "=0.4.2"`（必须与宿主精确一致）；
-- **当前版本**：**0.2.1**。旧版 GPUI 扩展 DLL（只导出 `kite_extension_entry_v1`）无法加载，请使用本仓库 **0.2.x** 的 DLL。
+- **依赖与 ABI**：`kite-sdk` 0.3（Kite 插件 ABI v1：`Plugin` trait + `export_plugin!`，DLL 导出 `kite_plugin_abi_version` / `kite_plugin_cpui_version` / `kite_plugin_manifest` / `kite_plugin_create` / `kite_plugin_render` / `kite_plugin_destroy`）、`cpui = "=0.4.2"`（必须与宿主精确一致）；
+- **当前版本**：**0.2.2**。旧版 GPUI 扩展 DLL（只导出 `kite_extension_entry_v1`）无法加载，请使用本仓库 **0.2.x** 的 DLL。
 
-1. 从本仓库的 [Releases](https://github.com/kite-official/kite-ext-monitor/releases) 下载 **v0.2.1**（或更新的 0.2.x）的 `kite-ext-monitor-windows-x64.zip`，解压得到 `kite_ext_monitor.dll`；`v0.1.x` 是旧版 GPUI 协议包，不能在 Kite v0.4.0 中加载；
+1. 从本仓库的 [Releases](https://github.com/kite-official/kite-ext-monitor/releases) 下载 **v0.2.2**（或更新的 0.2.x）的 `kite-ext-monitor-windows-x64.zip`，解压得到 `kite_ext_monitor.dll`；`v0.1.x` 是旧版 GPUI 协议包，不能在 Kite v0.4.0 中加载；
 2. 把 DLL 放到 `%APPDATA%\Kite\extensions\`（或 `kite.exe` 同级的 `extensions\` 目录），或者设置环境变量 `KITE_PLUGIN_DIR` 指向 DLL 所在目录（设置后**只**扫描该目录，适合本地开发）；
-3. 重启 Kite，在 **设置 → 扩展管理** 中确认「系统监控 0.2.1」已加载，然后在搜索框输入 `mon`，按 **Enter** 或点击搜索结果进入。
+3. 重启 Kite，在 **设置 → 扩展管理** 中确认「系统监控 0.2.2」已加载，然后在搜索框输入 `mon`，按 **Enter** 或点击搜索结果进入。
 
 > 扩展商店中的上架包由各仓库的 Release 发布。如果商店里的仍是旧 GPUI 包，Kite v0.4.0 会提示协议不兼容并拒绝加载，请按上面的步骤手动安装新版 DLL。
 
@@ -42,7 +42,7 @@ cargo build --release --target-dir target
 # 产物：target\release\kite_ext_monitor.dll
 ```
 
-依赖要求（必须与宿主一致）：`cpui = "=0.4.2"`、`kite-sdk 0.2`（ABI v1，`Cargo.toml` 里是 `../kite/crates/kite-sdk`）；Rust 2024 edition，建议使用与 Kite CI 相同的工具链（`1.100.0-x86_64-pc-windows-msvc`）。
+依赖要求（必须与宿主一致）：`cpui = "=0.4.2"`、`kite-sdk 0.3`（ABI v1，`Cargo.toml` 里是 `../kite/crates/kite-sdk`）；Rust 2024 edition，建议使用与 Kite CI 相同的工具链（`1.100.0-x86_64-pc-windows-msvc`）。
 
 ### 离屏预览
 
@@ -57,7 +57,7 @@ $env:KITE_PLUGIN_DIR = "$w\plugins"
 kite-preview "$w\shot.bmp" --ext-keyword mon --frames 4
 ```
 
-stdout 出现 `plugin: 系统监控 (mon) v0.2.1` 即加载成功（没有 `plugin error`）；加上 `--light` 可预览浅色主题。把 BMP 转为 PNG 即可查看。
+stdout 出现 `plugin: 系统监控 (mon) v0.2.2` 即加载成功（没有 `plugin error`）；加上 `--light` 可预览浅色主题。把 BMP 转为 PNG 即可查看。
 
 ## 实现说明
 
@@ -85,7 +85,7 @@ stdout 出现 `plugin: 系统监控 (mon) v0.2.1` 即加载成功（没有 `plug
 
 - 推送 `main`、PR 或手动 `workflow_dispatch` 会运行测试 / 构建并上传 zip artifact；
 - 推送 `v*` 标签时额外创建 / 更新 GitHub Release 并附带该 zip；
-- workflow 里 Kite 的 `ref` 目前指向 `main`（ABI v1 的 `kite-sdk` 0.2 先落在 main 上）；Kite `v0.4.0` 打标签后建议把它改为该标签。
+- workflow 里 Kite 的 `ref` 目前指向 `main`（ABI v1 的 `kite-sdk` 0.3 先落在 main 上）；Kite `v0.4.0` 打标签后建议把它改为该标签。
 
 ## 相关链接
 

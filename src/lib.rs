@@ -90,6 +90,10 @@ impl Plugin for MonitorPlugin {
     const DESCRIPTION: &'static str = "实时查看 CPU、内存、磁盘、网络速率和占用最高的进程";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
+    const AUTHOR: &'static str = "Kite";
+    const ICON: &'static str = "Monitor";
+    const ACCENT: u32 = 0x22D3EE;
+    const HOMEPAGE: &'static str = "https://github.com/kite-official/kite-ext-monitor";
     fn new(_host: &HostApi) -> Self {
         let mut collector = Collector::new();
         // 预热计数器后立即取一份快照，首帧就有内存 / 磁盘 / 进程数据。
@@ -175,7 +179,18 @@ mod tests {
         assert_eq!(field(manifest.name), "系统监控");
         assert_eq!(field(manifest.keyword), "mon");
         assert!(field(manifest.description).contains("CPU"));
-        assert_eq!(field(manifest.version), "0.2.1");
+        assert_eq!(field(manifest.version), "0.2.2");
+
+        // Optional SDK 0.3 metadata export: author / icon / accent / homepage.
+        let metadata = unsafe { &*crate::kite_plugin_metadata() };
+        assert_eq!(metadata.abi_version, 1);
+        assert_eq!(field(metadata.author), "Kite");
+        assert_eq!(field(metadata.icon), "Monitor");
+        assert_eq!(metadata.accent, 0x22D3EE);
+        assert_eq!(
+            field(metadata.homepage),
+            "https://github.com/kite-official/kite-ext-monitor"
+        );
 
         // The ABI requires a lowercase ASCII keyword without spaces.
         let keyword = field(manifest.keyword);

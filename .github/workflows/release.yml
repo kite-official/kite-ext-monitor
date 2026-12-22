@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kite-official/kite
-          # Provides kite-sdk 0.2 (ABI v1) and CPUI 0.4.2. v0.4.0 is not tagged
+          # Provides kite-sdk 0.3 (ABI v1) and CPUI 0.4.2. v0.4.0 is not tagged
           # yet, so this tracks main; pin it to the v0.4.0 tag once released.
           ref: main
           path: kite
